@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 ITEM_FIELDS = [
     "id", "changekey", "subject", "sender", "datetime_received", "is_read",
     "has_attachments", "importance", "categories", "conversation_id",
-    "message_id", "to_recipients", "text_body",
+    "message_id", "to_recipients",
 ]
 TASK_FIELDS = ["id", "changekey", "subject", "due_date", "is_complete", "status"]
 BODY_CLEAN_MAX = 20_000

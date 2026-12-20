@@ -507,7 +507,10 @@ class CacheStore:
         except sqlite3.Error:
             return body
         if row is not None and row["hits"] >= SIG_MIN_HITS:
-            return body.rstrip().rpartition("\n\n")[0].rstrip()
+            head = body.rstrip().rpartition("\n\n")[0].rstrip()
+            # Never strip the WHOLE body: when the learned block is all
+            # there is (no blank-line separator / empty head), keep it.
+            return head if head else body
         return body
 
     def get_message(self, ews_id: str) -> Optional[sqlite3.Row]:
