@@ -483,7 +483,9 @@ async def _get_message(ctx: Context, id: str, format: str = "full",
         except Exception as exc:
             logger.warning("cache get_message failed (%s) — live", exc)
             row = None
-        if row is not None:
+        # A row without a body (SyncFolderItems never returns bodies)
+        # must not be served as an empty message — go live instead.
+        if row is not None and (row["body_clean"] or ""):
             as_of = _cache_watermark(ctx, row["folder"])
             message = (_row_card(ctx, row) if format == "concise"
                        else _row_full(ctx, row))

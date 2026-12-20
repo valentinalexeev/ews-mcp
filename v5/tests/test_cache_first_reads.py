@@ -217,3 +217,11 @@ def test_write_through_update_and_delete(tmp_path):
     res = _run(ctx, "delete_messages", ids=["RAW-1"])
     assert res["deleted"] == 1
     assert ctx.cache.get_message("RAW-1") is None  # tombstoned
+
+
+def test_get_message_empty_cached_body_goes_live(tmp_path):
+    ctx = _ctx(tmp_path, NoTouchGateway())
+    with ctx.cache._write() as conn:
+        conn.execute("UPDATE messages SET body_clean='' WHERE ews_id=?", ("RAW-1",))
+    res = _run(ctx, "get_message", id="RAW-1")
+    assert res["ok"] is False  # NoTouchGateway hit → went live

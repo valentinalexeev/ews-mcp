@@ -200,3 +200,18 @@ def test_task_rows(store):
     store.delete_tasks_by_id(["T1"])
     rows, total = store.task_rows(include_completed=True)
     assert total == 1
+
+
+def test_strip_learned_signature_keeps_body_when_whole_body_is_block(
+        tmp_path, monkeypatch):
+    from ewsmcp.cache import store as store_mod
+    s = store_mod.CacheStore(tmp_path / "m.db")
+    # A learned block that IS the whole body (no "\n\n" head) must not
+    # strip the message to "".
+    monkeypatch.setattr(store_mod, "trailing_block", lambda b: b.strip() or None)
+    with s._write() as conn:
+        conn.execute(
+            "INSERT INTO sender_sigs (sender_email, sig_hash, hits) VALUES (?,?,?)",
+            ("x@corp", store_mod._sig_hash("x@corp", "Thanks, Bob"), 9))
+    assert s.strip_learned_signature("x@corp", "Thanks, Bob") == "Thanks, Bob"
+
