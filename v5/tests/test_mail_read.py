@@ -278,6 +278,30 @@ def test_get_message_concise_returns_card(tmp_path):
     assert "body" not in res["message"]
 
 
+def test_get_message_fresh_returns_web_link(tmp_path):
+    item = _msg("RAW-1=", text_body="Hello.")
+    item.webclient_read_form_query_string = (
+        "https://mail.corp.example/owa/?ItemID=RAW-1%3D&exvsurl=1&viewmodel=ReadMessageItem")
+    account = _account()
+    account.fetch = MagicMock(return_value=[item])
+    ctx = _ctx(tmp_path, account)
+    res = _run(ctx, "get_message", id="RAW-1=", fresh=True)
+    assert res["message"]["web_link"] == item.webclient_read_form_query_string
+    card = _run(ctx, "get_message", id="RAW-1=", fresh=True, format="concise")
+    assert card["message"]["web_link"] == item.webclient_read_form_query_string
+    assert "webclient_read_form_query_string" in account.fetch.call_args.kwargs["only_fields"]
+
+
+def test_get_message_without_web_link_omits_field(tmp_path):
+    item = _msg("RAW-1=", text_body="Hello.")
+    item.webclient_read_form_query_string = None
+    account = _account()
+    account.fetch = MagicMock(return_value=[item])
+    ctx = _ctx(tmp_path, account)
+    res = _run(ctx, "get_message", id="RAW-1=", fresh=True)
+    assert "web_link" not in res["message"]
+
+
 def test_get_message_stale_id_maps_to_not_found(tmp_path):
     class ErrorItemNotFound(Exception):
         pass

@@ -470,6 +470,18 @@ async def _search_messages(ctx: Context, query: Optional[str] = None,
 # --------------------------------------------------------------------------
 
 
+# EWS WebClientReadFormQueryString: the item's Outlook-on-the-web read URL,
+# absolute as Exchange returns it. Live path only (the mirror doesn't store it).
+_WEB_LINK_FIELD = "webclient_read_form_query_string"
+
+
+def _with_web_link(message: Dict[str, Any], item: Any) -> Dict[str, Any]:
+    link = getattr(item, _WEB_LINK_FIELD, None)
+    if isinstance(link, str) and link.strip():
+        message["web_link"] = link.strip()
+    return message
+
+
 async def _get_message(ctx: Context, id: str, format: str = "full",
                        include_html: bool = False,
                        fresh: bool = False) -> Dict[str, Any]:
@@ -493,14 +505,15 @@ async def _get_message(ctx: Context, id: str, format: str = "full",
     if format == "concise":
         # Card projection: never pull the full item (incl. MIME) for a card.
         item = await ctx.gateway.call(
-            lambda account: _fetch_one(account, raw_id, only=list(_PROJECTION)))
-        return _stamp({"ok": True, "message": msg_card(item, ctx.aliaser, tz)},
-                      "live")
+            lambda account: _fetch_one(account, raw_id,
+                                       only=list(_PROJECTION) + [_WEB_LINK_FIELD]))
+        return _stamp({"ok": True, "message": _with_web_link(
+            msg_card(item, ctx.aliaser, tz), item)}, "live")
     item = await ctx.gateway.call(lambda account: _fetch_one(account, raw_id))
-    return _stamp({"ok": True, "message": msg_full(
+    return _stamp({"ok": True, "message": _with_web_link(msg_full(
         item, ctx.aliaser, tz, ctx.settings.body_max_chars,
         include_html=bool(include_html),
-    )}, "live")
+    ), item)}, "live")
 
 
 # --------------------------------------------------------------------------
