@@ -14,9 +14,10 @@ from ewsmcp.cache.store import CacheStore
 
 
 def make_row(ews_id, *, folder="inbox", subject="Budget review",
-             sender_email="a@corp.example", sender_name="Ahmed",
+             sender_email="a@corp.example", sender_name="Sender",
              body="please review the numbers", date_ts=None, is_read=1,
-             has_attachments=0, conv="CONV-1", imid=None, to=None):
+             has_attachments=0, conv="CONV-1", imid=None, to=None,
+             importance=None, categories=None):
     return {
         "ews_id": ews_id,
         "changekey": "CK",
@@ -30,8 +31,8 @@ def make_row(ews_id, *, folder="inbox", subject="Budget review",
         "date_iso": "2026-07-01T09:00+03:00",
         "is_read": is_read,
         "has_attachments": has_attachments,
-        "importance": None,
-        "categories_json": "[]",
+        "importance": importance,
+        "categories_json": json.dumps(list(categories or [])),
         "body_clean": body,
         "internet_message_id": imid or f"<{ews_id}@corp.example>",
         "norm_text": CacheStore.norm_for_row(subject, sender_name,
@@ -215,3 +216,79 @@ def test_strip_learned_signature_keeps_body_when_whole_body_is_block(
             ("x@corp", store_mod._sig_hash("x@corp", "Thanks, Bob"), 9))
     assert s.strip_learned_signature("x@corp", "Thanks, Bob") == "Thanks, Bob"
 
+
+# schema 1 folders table: no folder_class column.
+_LEGACY_FOLDERS_DDL = """
+CREATE TABLE folders (
+    ews_id   TEXT PRIMARY KEY,
+    name     TEXT,
+    path     TEXT,
+    wk       TEXT,
+    total    INTEGER,
+    unread   INTEGER,
+    children INTEGER
+);
+"""
+
+
+def test_schema_1_mirror_gains_folder_class_without_losing_rows(tmp_path):
+    """Deployed mirrors predate folder_class; CREATE TABLE IF NOT EXISTS will
+    not add it, and the read path selects the column unconditionally — so the
+    ALTER has to run on open, and mirrored folders have to survive it."""
+    db_path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(db_path)
+    legacy.executescript(_LEGACY_FOLDERS_DDL)
+    legacy.execute("INSERT INTO folders VALUES ('F-IN', 'Inbox', 'Inbox', "
+                   "'f:inbox', 3, 1, 0)")
+    legacy.commit()
+    legacy.close()
+
+    store = CacheStore(db_path)
+    try:
+        rows = store.folder_rows()
+        assert [r["path"] for r in rows] == ["Inbox"]
+        assert rows[0]["unread"] == 1
+        assert rows[0]["folder_class"] is None  # migrated, not yet backfilled
+    finally:
+        store.close()
+
+
+def test_importance_filter_and_combinations(store):
+    now = int(time.time())
+    store.upsert_messages([
+        make_row("M-HIGH-1", sender_email="alice@example.com", is_read=0,
+                 date_ts=now - 10, importance="High", categories=["Finance"]),
+        make_row("M-HIGH-2", sender_email="bob@example.com", is_read=1,
+                 date_ts=now - 200, importance=" High ", categories=["Ops"]),
+        make_row("M-NORM-EXP", sender_email="alice@example.com", is_read=0,
+                 date_ts=now - 20, importance="Normal", categories=["Finance"]),
+        make_row("M-NORM-NULL", sender_email="alice@example.com", is_read=1,
+                 date_ts=now - 30, importance=None),
+        make_row("M-NORM-BLANK", sender_email="alice@example.com", is_read=1,
+                 date_ts=now - 35, importance="   "),
+        make_row("M-LOW", sender_email="carol@example.com", is_read=0,
+                 date_ts=now - 40, importance="Low", categories=["Newsletter"]),
+    ])
+
+    rows, total = store.search_messages(importance="high")
+    assert total == 2 and [r["ews_id"] for r in rows] == ["M-HIGH-1", "M-HIGH-2"]
+
+    rows, total = store.search_messages(importance="low")
+    assert total == 1 and [r["ews_id"] for r in rows] == ["M-LOW"]
+
+    rows, total = store.search_messages(importance="normal")
+    assert total == 3
+    assert [r["ews_id"] for r in rows] == [
+        "M-NORM-EXP", "M-NORM-NULL", "M-NORM-BLANK",
+    ]
+
+    # Combined with sender, date window, unread, and categories
+    rows, total = store.search_messages(
+        importance="high",
+        sender="alice@example.com",
+        since_ts=now - 60,
+        until_ts=now,
+        is_unread=True,
+        categories=["Finance"],
+    )
+    assert total == 1 and [r["ews_id"] for r in rows] == ["M-HIGH-1"]
