@@ -1,14 +1,13 @@
 """Per-mailbox SQLite mirror — the "fetch email very fast" core.
 
-Design rules (hard requirements, lessons from a real SQLite corruption in
-a sibling project):
+Design rules (invariants for concurrent SQLite access):
 
 - SINGLE WRITER. Only this store's writer connection (used by the sync
   engine and the write-through path, serialized by one lock) ever writes.
   Tool reads open short-lived ``mode=ro`` connections — under WAL they
   never block the writer and can't corrupt anything.
 - Cleaned bodies are stored ONCE at sync time (``bodyclean`` output), so
-  the measured 115 kB raw-HTML email costs its ~150 chars exactly once.
+  plain text is extracted once rather than on every read.
 - Arabic-correct FTS: ``messages_fts`` indexes a NORMALIZED shadow text
   (``normalize.normalize_ar`` over subject + sender + body), queries are
   normalized with the same function, and the tokenizer adds
@@ -251,8 +250,8 @@ class CacheStore:
 
         Also LEARNS per-sender signatures: the trailing block of each body
         is hashed per sender; once the same block recurs SIG_MIN_HITS times
-        the read paths strip it (closes the measured gap where a corporate
-        signature survived clean_body)."""
+        the read paths strip it (strips recurring footers that do not start
+        with a standard closer)."""
         if not rows:
             return 0
         with self._write() as conn:
@@ -451,6 +450,7 @@ class CacheStore:
         is_unread: Optional[bool] = None,
         has_attachments: Optional[bool] = None,
         categories: Optional[List[str]] = None,
+        importance: Optional[str] = None,
         offset: int = 0,
         limit: int = 20,
     ) -> Tuple[List[sqlite3.Row], int]:
@@ -499,6 +499,16 @@ class CacheStore:
                     "EXISTS (SELECT 1 FROM json_each(m.categories_json) "
                     "WHERE value = ?)")
                 params.append(cat)
+        if importance is not None:
+            imp = importance.strip().lower()
+            if imp == "normal":
+                where.append(
+                    "(m.importance IS NULL OR trim(m.importance) = '' "
+                    "OR lower(trim(m.importance)) = 'normal')"
+                )
+            else:
+                where.append("lower(trim(m.importance)) = ?")
+                params.append(imp)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         base = f"FROM messages m {joins}{clause}"
         with self._read() as conn:
@@ -528,7 +538,10 @@ class CacheStore:
         except sqlite3.Error:
             return body
         if row is not None and row["hits"] >= SIG_MIN_HITS:
-            return body.rstrip().rpartition("\n\n")[0].rstrip()
+            head = body.rstrip().rpartition("\n\n")[0].rstrip()
+            # Never strip the WHOLE body: when the learned block is all
+            # there is (no blank-line separator / empty head), keep it.
+            return head if head else body
         return body
 
     def get_message(self, ews_id: str) -> Optional[sqlite3.Row]:

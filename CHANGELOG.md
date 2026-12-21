@@ -2,27 +2,403 @@
 
 ## [Unreleased]
 
+## [4.5.0a4] - 2026-11-17
+
 ### Added
-- `list_folders` rows now expose `folder_class`, the raw EWS
-  FolderClass string (`IPF.Note`, `IPF.Appointment`, `IPF.Contact`,
-  …), on both the cache and live lanes; omitted when Exchange
-  reports none. Existing local mirrors gain the `folders.folder_class`
-  column on open and fill it on the next hierarchy sync.
+- **`create_draft` and `update_draft` in `v5/` accept `body_format="html"` alongside the `"text"`
+  default.**
+  - `ewsmcp.htmlsafe` runs a custom linear-time, non-raising, stdlib-only tokenizer off the event
+    loop in under 2 s for inputs up to 200,000 characters.
+  - Markup is rebuilt from scratch to a fixed point as `<html><body…>…</body></html>`, carrying
+    `dir`, `lang`, `align`, and `style` from input `<html>` or `<body>` onto `<body>`.
+  - Parsing handles omitted `</head>`, HTML5 end-tag quote rules, HTML5 raw-text elements
+    including `noembed`, `noframes`, `xmp`, and `iframe`, `/` on non-void HTML elements, implied
+    browser end tags, and combining-mark runs capped at 30.
+  - Allow-lists keep formatting, list, table, and link elements and attributes; in attribute
+    values, numeric character references decode with or without `;`, and named ones only when
+    terminated with `;` so `&region=sa` stays verbatim.
+  - Links allow only `http`, `https`, and address-only `mailto`; anchors with no visible text in
+    any descendant, table cells included, are removed, and `mailto:` query, fragment, and
+    extra-recipient parts are stripped and counted in `removed_links`.
+  - CSS keeps typography and layout declarations with normalised internal whitespace, restricts
+    `unicode-bidi` to `normal|embed|isolate|plaintext`, and drops `font-size` of `0` or
+    `< 6px/pt`.
+  - Bidi overrides `U+202D` and `U+202E`, `img`, scripts, styles, forms, embeds, `noembed`,
+    `noframes`, SVG/MathML, comments, marked sections, CDATA, and event handlers are dropped.
+  - Inputs over 200,000 characters on the input string—escaped output may be longer—or leaving no
+    visible non-blank text fail with `validation` before touching Exchange; first-pass removals
+    are reported in `sanitised`, and `update_draft` reports `body_format` only when `body` is
+    supplied.
+- **`send_draft` phase-1 previews inspect stored draft HTML and report links, destination hosts,
+  and link-mismatch warnings.**
+  - Inspection runs off the event loop in under 5 s up to 2,000,000 characters without holding
+    the GIL for more than ~0.2 s; larger bodies list hosts from the raw-text union scan only and
+    set `links_unverified: true`.
+  - Attribute scanning walks `href`, `xlink:href`, `action`, `formaction`, `src`, `srcset`,
+    `background`, `poster`, `data`, and `cite`.
+  - A parser-independent raw-text URL scan adds the union over eight readings: character
+    references with none decoded, browser rules once, browser rules to a 3-pass fixed point, and
+    all character references to a 3-pass fixed point, each with tab/CR/LF deleted and replaced by
+    a space.
+  - `link_hosts` orders mismatching link hosts first, then other link hosts, `embedded: true`
+    non-anchor hosts, and `unparsed: true` raw-scan hosts; hosts over 253 characters are cut to
+    80 without IDNA, and the list caps at 50 with `link_hosts_total` and `links_unverified: true`.
+  - `links` lists mismatching links first, up to 20 distinct `{text, href}` pairs with `text`
+    capped at 120 characters, plus `links_total`.
+  - `warnings` orders unverified and size notices first, then the singular hosts-omitted and
+    outside-normal-markup notices, then mismatch warnings—covering dot-whitespace, mixed
+    ASCII/non-ASCII link-text tokens, and `mailto:` multi-recipient or query links, shown up to
+    100 with a count line and `links_unverified: true` beyond 100—and finally non-critical
+    warnings folded beyond three per kind.
+  - Stored HTML in `_body_html` stays bound into the confirmation token.
+- **`update_draft` accepts `remove_attachments` to remove draft attachments by name or id.**
+  - Entries accept attachment names, `a`-alias ids reported by `add_draft_attachment` or
+    `update_draft`, or raw EWS attachment ids.
+  - All selectors match up front—all-or-nothing—under `_draft_lock` on items in `f:drafts` only.
+  - Unknown entries, with echoed selectors cut to 80 characters, and ambiguous duplicate names
+    fail with `validation` before writing; duplicate-name errors list the `a`-alias ids to choose
+    from.
+  - Removals run before saving `to`, `cc`, `bcc`, `subject`, or `body` and return remaining
+    `attachments`; if a multi-delete fails partway, no other fields change and the error reports
+    `removed` and remaining `attachments`.
+  - Removing an attachment invalidates any earlier `send_draft` confirmation token; `send_draft`
+    binds attachments by `name`, `size`, and `id`, not a content hash.
+- **`add_draft_attachment` accepts `message_id` to attach an existing mail message as a
+  `message/rfc822` `.eml` file.**
+  - `message_id` is mutually exclusive with `content_base64` and `path`; non-mail items and the
+    draft itself fail with `validation`.
+  - Declared `size` is checked against `EWS_MAX_ATTACHMENT_MB` before downloading `mime_content`,
+    and real size is checked again after download.
+  - `Bcc` and `Resent-Bcc` headers, folded lines included, are stripped from the attached copy.
+  - Filename sanitisation removes format and C0/C1 control characters, prefixes `_` onto reserved
+    Windows device stems `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, and `LPT1`–`LPT9`, and caps
+    stems at 120 characters and 200 UTF-8 bytes before `.eml` with `message.eml` fallback.
+  - Returns short `a`-alias attachment `id` values and invalidates any earlier `send_draft`
+    confirmation token.
+- **`get_attachment` in `v5/` extracts text in memory from PDF, Office, mail, HTML, and
+  plain-text attachments.**
+  - Implemented across `v5/ewsmcp/toolerror.py`, `v5/ewsmcp/extract.py`,
+    `v5/ewsmcp/extract_child.py`, `v5/ewsmcp/extract_worker.py`, and `v5/ewsmcp/pdftext.py`.
+  - Document formats `pdf`, `docx`, `xlsx`, `pptx`, `eml`, `message`, and `html` run in
+    `python -m ewsmcp.extract_child`, loading only stdlib, `defusedxml`, and extraction modules;
+    `pypdf` imports lazily only when a PDF arrives, never loading `exchangelib`, `mcp`, or
+    `requests`.
+  - At most `2` workers run concurrently without holding mail gateway threads, under a `20` s
+    hard wall-clock deadline and a `75%` soft deadline between pages, sheets, slides, blocks, or
+    message parts that returns `partial: true`, unit counts read, and `notes`.
+  - Each child self-applies a `1,024` MB memory ceiling before reading `stdin` via Win32 Job
+    Object on Windows or `RLIMIT_AS` on Linux, reported via
+    `get_server_status.document_memory_ceiling` with `enforced: false` when un-enforced on other
+    platforms. The parent enforces a Win32 kill-on-close Job Object or POSIX `start_new_session`
+    plus process-group `SIGKILL`, kills the child immediately on `asyncio` cancellation while
+    holding the concurrency slot until cleanup finishes, and validates child JSON as hostile
+    input.
+  - Workers use a scrubbed environment without `USERNAME`, a reduced `PATH`, and an empty
+    temporary `cwd` removed with retry after child exit; Linux marks the server process
+    non-dumpable via `prctl(PR_SET_DUMPABLE, 0)` before the first worker unless
+    `EWS_KEEP_DUMPABLE=true`, and temp-folder or worker-creation failures return `internal`
+    without opening the circuit breaker.
+  - The worker contains time, memory, and parser crashes; it is not an OS user or filesystem
+    sandbox.
+  - Plain-text files `.txt`, `.csv`, `.md`, `.log`, `.json`, and `text/*` decode and slice in the
+    server process without spawning a worker, reading only enough bytes for `5,000,000`
+    characters with no per-line loop or line-ending normalisation, stripping BOMs, and replacing
+    lone surrogates with `U+FFFD`; Outlook `.msg` files return `mode: "info"` with a
+    save-and-open note and hint in both `mode="auto"` and `mode="text"`, while existing S/MIME
+    `.p7m` and `.p7s` handling and `mode="auto"` behaviour are preserved.
 
-### Documentation
-- Repository-wide revamp: the root README is now a single front door
-  (version guide, stdio-first quick start); `docs/README.md` maps all
-  documentation; the ten 4.0-era documents moved to `docs/legacy/` with
-  banners; `v5/docs/API.md` gained a generated per-tool parameter
-  reference (`dump_tool_table.py` now emits and drift-checks it).
+  | Format | Extraction behaviour and limits |
+  |---|---|
+  | `.pdf` | Optional extra `ews-mcp[extract]` / `pypdf>=6.21,<7` in `dev` and `v5/Dockerfile`; `500`-page bound; `layout` and plain-mode text with `ewsmcp.pdftext` RTL repair |
+  | `.docx` / `.docm` | Reads `mc:Choice`-only `mc:AlternateContent` |
+  | `.xlsx` / `.xlsm` | Streamed worksheets under `--- Sheet: <name> ---` up to `5,000` rows × `50` columns per sheet, `2,000` characters per cell, and `≤10`-character cell references |
+  | `.pptx` / `.pptm` | Slides under `--- Slide N ---` in presentation order |
+  | `.eml` | `compat32` policy with raw 8-bit header bytes recovered as UTF-8 falling back to `Windows-1256` before the `4,000`-character header cut, and `≤50` addresses per header |
+  | Exchange item / HTML | Attached Exchange items via `ItemAttachment` with `extracted_from: "message"`, and `.html` / `.htm` |
 
-### Removed
-- Legacy helper scripts (`run.sh`, `scripts/build.sh`,
-  `scripts/deploy.sh`, `scripts/setup.sh`,
-  `scripts/setup-basic-auth.sh`) and redundant configuration examples
-  (`.env.basic.example`, `.env.oauth2.example`, `.env.ai.example`).
-  One template per line remains: root `.env.example` (4.0) and
-  `v5/.env.example` (4.5).
+#### `.pdf`
+
+- Optional extra `ews-mcp[extract]` / `pypdf>=6.21,<7`, installed in `dev` and `v5/Dockerfile`,
+  with a `500`-page bound.
+- Runs `layout` mode with `ewsmcp.pdftext` in-memory `/ToUnicode` multi-letter RTL ligature
+  repair and single start-string `bfrange` expansion up to `256` codes.
+- Uses unpatched plain-mode text for linear split-word repair up to `12` pieces and file-order
+  recovery when rotated text or Form `/XObject` content is invisible to `layout` mode.
+- Preserves byte-identical passthrough on layout-visible non-RTL pages.
+- Applies whole-word `Word` vs Unicode reading-order conversion up to `5,000` characters per
+  line, plus Arabic presentation-form and Persian-twin folding.
+- Reports `"no text layer"` only when both layout and plain passes are empty.
+
+#### `.xlsx` / `.xlsm`
+
+- Streams worksheets under `--- Sheet: <name> ---` up to `5,000` rows × `50` columns per sheet so
+  large worksheets still return their first `5,000` rows with a cut note.
+- Formats ISO date/time and percentage values from `xl/styles.xml`, with a fallback note if
+  unreadable.
+- Caps cell text at `2,000` characters per cell and uses `≤10`-character cell references.
+
+- **Character-offset paging on `get_attachment` serves extracted text in slices from an in-memory
+  cache with archive and XML safety bounds.**
+  - Responses include `offset`, `total_chars`, `next_offset` when more follows, `extracted_from`,
+    `pages`/`slides`/`sheets`, and `pages_read`/`slides_read`/`sheets_read`.
+  - Every part repeats `partial: true` when cut and, when present, `note` and `notes`—a list of
+    at most `8` notes of `≤300` characters, with cut notes first and repeated notes folded with a
+    count.
+  - Cache entries are keyed by `(attachment_id, size)` or an unambiguous fallback tuple; calls
+    with `offset > 0` resolve strictly via the exact `(message_id, attachment)` selector binding
+    or a single metadata-only picker lookup.
+  - Archive and XML checks enforce `defusedxml` DTD/entity rejection and return `≤300`-character
+    `validation` errors and notes echoing at most `80` characters of file-supplied text without
+    opening the circuit breaker.
+
+  | Limit | Value |
+  |---|---|
+  | Extracted text per document | `5,000,000` characters; `20,000` characters per `get_attachment` slice |
+  | In-memory document text cache | At most `4` documents and `8,000,000` characters total, `10`-minute TTL |
+  | Attachment size ceiling | `EWS_MAX_ATTACHMENT_MB` |
+  | ZIP archive members | Stored or deflated members only; `2,000` archive members checked before reading |
+  | Streamed archive / XML reads | `30` MiB per non-streamed member, `20` MiB per non-streamed XML part, `100` MiB total read |
+  | Iterative XML depth | `256` |
+
+- **`find_people` and `get_contact` return `department` and `office` on person results when
+  provided by the directory or contact record.**
+  - Adds `Contact` and `Attachment`/`ItemAttachment` field pins in
+    `test_exchangelib_signatures.py`.
+- **`search_messages(importance="high"|"normal"|"low")` filters messages by importance with
+  identical semantics on the SQLite mirror and live EWS lanes.**
+  - Combinable with `sender`, `since`, `until`, `is_unread`, `categories`, `has_attachments`,
+    `flag_complete`, `folder="f:all"`, and `recursive=true`, without calling `QuerySet.count()`
+    on large sets.
+  - Message cards and full message DTOs also emit `importance: "low"` alongside `"high"`.
+- **`get_messages(ids, format="concise"|"full", fresh=false)` at the `read` tier fetches up to 20
+  messages in one call in the exact order requested.**
+  - Resolves each id individually inside the handler, rejecting non-message aliases locally
+    without contacting Exchange and falling back to per-id fetches if batch `fetch` raises
+    mid-stream.
+  - Reports per-item failures in `failed` as `[{id, index, code, error}]` using the caller's
+    exact input id without minting aliases.
+  - Stamps `source: "mixed"` with per-item `source`, plus `as_of` on mirror rows, when mirror and
+    live hits mix.
+  - Never downloads attachment bytes: PKCS#7 S/MIME attachments report `smime_type: "candidate"`
+    from name and MIME type only, whereas `get_message` provides the confirmed `"signed"` or
+    `"enveloped"` classification.
+- **`list_folders(query="...")` matches folder names or full paths by case-insensitive substring
+  across the folder tree on both the mirror and live lanes.**
+  - Searches the entire folder tree on the mirror or live lane when `parent` is omitted; when
+    `parent` is set, walks `parent`'s subtree live while still ignoring `depth` and returning full
+    root-anchored paths.
+  - Rejects empty or whitespace-only `query` strings with `validation`.
+- **`get_message(format="eml")` saves a message's RFC-822 `mime_content` exclusively under
+  `DATA_DIR/attachments` and returns only `saved_path` and `size_bytes`.**
+  - Shares file-writing behaviour with `get_attachment(mode="save")`: never overwrites existing
+    files, adds `-2`, `-3`, … suffixes, caps filename stems at 200 UTF-8 bytes on a character
+    boundary, guards reserved device stems, and reports local disk failures as `internal` without
+    tripping the Exchange circuit breaker.
+  - Enforces the `EWS_MAX_ATTACHMENT_MB` ceiling before and after fetching MIME bytes.
+  - A message exported from Sent Items may contain its `Bcc` header because the file is the
+    message as the mailbox holds it.
+  - Adds `Item.importance` and `Item.mime_content` field and projection pins in
+    `test_exchangelib_signatures.py`.
+
+### Changed
+- **`cancel_event` in `v5/` inspects the calendar entry in a single projected fetch per phase and
+  fails closed when item type or organizer ownership is not verified.**
+  - Non-`CalendarItem` items fail with `validation`.
+  - Cancellation `attendees` pass through the dispatcher's recipient guard and external-recipient
+    warning.
+  - Recurring series masters with `type="RecurringMaster"` are flagged in the preview with
+    `series: true`, `scope: "series"`, and a warning `note`.
+  - Binds `start`, `end`, `type`, `series`, `action`, `is_meeting`, `attendees`, `subject`, and
+    `message` into the confirmation token; tool count, class, tier, and two-phase confirmation
+    are unchanged.
+
+  | Response type | `is_meeting` and attendee lists | Outcome |
+  |---|---|---|
+  | `my_response_type="Organizer"` | `is_meeting` is true or any attendee list is non-empty | Cancels the meeting |
+  | `my_response_type="Organizer"` | `is_meeting` is false and all attendee lists are empty | Moves to Deleted Items with `SEND_TO_NONE` and `deleted: true` |
+  | `my_response_type="Organizer"` | `is_meeting` is missing and all attendee lists are empty | Fails with `validation` |
+  | `Accept`, `Decline`, `Tentative`, `NoResponseReceived` | Any | Fails with `validation` pointing to `respond_to_event` |
+  | `Unknown` or missing | `is_meeting` is explicitly false and all attendee lists are empty | Moves to Deleted Items with `SEND_TO_NONE` and `deleted: true` |
+  | `Unknown` or missing | `is_meeting` is true | Compares the organizer's SMTP address against the account's own addresses: ours cancels, foreign fails with `validation` pointing to `respond_to_event`, missing or non-SMTP fails with `validation` |
+  | `Unknown` or missing | `is_meeting` is missing, or `is_meeting` is false with attendees | Fails with `validation` |
+
+- **The default `v5/` tool surface grows from 33 to 34 tools with `get_messages`.**
+  - Exposes **18** tools at `read`, **29** at `draft`, and **34** at `full`.
+  - Exposes **35** tools when the semantic tier is enabled, keeping the ≤35 design cap.
+- **Notifying calendar calls in `v5/` now enforce `SEND_ENABLED` at phase one, preview stored
+  attendees on `update_event`, and count toward `EWS_MAX_SENDS_PER_HOUR`.**
+  - `create_event(send_invitations=true)`, `update_event(notify_attendees=true)`, and
+    `cancel_event` on a meeting with attendees are now refused with `kill_switch` at phase one
+    while `SEND_ENABLED=false`, before any token is issued. Silent calendar edits and appointment
+    deletions without attendees are not affected.
+  - `update_event(notify_attendees=true)` now returns a phase-one `preview` with `event_id`,
+    current `subject`, `start`, `end`, `type`, `scope` when given, `attendee_count`, stored
+    `attendees`, and `changes`, showing a new body as a 200-character `body_snippet`.
+  - Stored attendees on `update_event(notify_attendees=true)` are checked at phase one against
+    `EWS_RECIPIENT_ALLOWLIST` and `EWS_RECIPIENT_DENYLIST`, failing with `recipient_blocked` when
+    disallowed and listing external addresses under `warnings`.
+  - `update_event(notify_attendees=true)` binds the event's `subject`, `location`, `start`, `end`,
+    `type`, `attendees`, `notify_attendees`, and every requested change, full `body` included, into
+    `confirm_token`, failing with `confirm_invalid` at phase two if the event changed.
+  - Confirmed invitations, update notices, and meeting cancellations now count toward the
+    in-memory per-process `EWS_MAX_SENDS_PER_HOUR` cap alongside `send_draft`, `respond_to_event`,
+    and `set_oof`.
+
+### Fixed
+- **Docker and development commands in `v5/README.md` now target `v5/`, reported in #164.**
+  - Running `docker build .` from the repository root, where the quick start leaves you, built
+    the legacy 4.0 image; the Docker example now builds the image from `v5/`.
+  - Development commands state that they run from `v5/`.
+- **HTML-to-text conversion for fallback message and calendar bodies, out-of-office texts, and
+  HTML attachments no longer depends on Python's `html.parser`.**
+  - On Python older than 3.11.14, 3.12.12 or 3.13.6 (the fix of that module shipped in those
+    releases), a body made of thousands of unterminated tags took seconds to minutes to convert;
+    conversion is now linear and returns the same text on every build.
+  - Mail without malformed markup converts as before across 900 recorded cases.
+  - Outlook-written mail whose head Exchange returns with a comment ending inside `<style>` no
+    longer gets a stray `<![endif]-->` or its title printed at the top of the text, and outside
+    `<svg>` and `<math>` the content of `<title>` is never shown.
+  - Hidden regions end where a browser ends them, preserving text after an unclosed `<head>`, a
+    `<![CDATA[` wrapper, a raw-text element such as `<textarea>` or `<iframe>`, a script
+    containing `<!--<script>`, or style and script elements inside `<svg>` and `<math>`.
+  - Markup left unterminated at the end of a body is dropped instead of shown as text, and HTML
+    attachments report a cut only when text was really cut.
+  - The converter is a reading aid, not a renderer; its limits are listed in `v5/DESIGN.md`.
+- **`SEND_ENABLED=false` now stops `cancel_event` from sending meeting cancellation notices.**
+  - Through `v4.5.0a3`, `SEND_ENABLED` did not stop a confirmed `cancel_event` from sending
+    cancellation notices with the caller's `message` to attendees.
+  - `ToolSpec.sends_mail` via `notifies` now refuses `cancel_event` with `kill_switch` at phase
+    one when the previewed `action` is `"cancel"`, backed by a second check in `_cancel_event`.
+    Appointments without attendees where `action` is `"delete"` still move to Deleted Items.
+- **`update_event(notify_attendees=true)` now checks stored attendees against the recipient allow
+  and deny lists.**
+  - Through `v4.5.0a3`, update notices went to the attendees stored on the event without checking
+    `EWS_RECIPIENT_ALLOWLIST` or `EWS_RECIPIENT_DENYLIST` and without external-recipient
+    `warnings`.
+  - Phase one now fetches required, optional, and resource attendees from the event, refuses
+    disallowed addresses with `recipient_blocked` before saving, and lists external recipients in
+    `warnings`.
+- **Invitations, update notices, and meeting cancellations are now counted by
+  `EWS_MAX_SENDS_PER_HOUR`.**
+  - Through `v4.5.0a3`, invitations from `create_event`, update notices from `update_event`, and
+    cancellations from `cancel_event` were not counted by the hourly cap.
+  - Every confirmed call that sends mail now shares the per-process hourly window and fails with
+    `rate_capped` and `retry_after_s` of at least `1` when the hour is full.
+- **A confirmed sending call refused with `rate_capped` now keeps its `confirm_token`.**
+  - Through `v4.5.0a3`, phase two consumed `confirm_token` before checking
+    `EWS_MAX_SENDS_PER_HOUR`, spending the token of the refused call.
+  - Phase two now verifies the token, rejects spent tokens with `confirm_invalid`, reserves the
+    send-cap slot, and consumes the token last, releasing the slot if a concurrent call spent the
+    token first. The same `confirm_token` works once the hour has room if it has not expired.
+  - Spent-token records are kept `5` s past expiry via `CONSUMED_GRACE_SECONDS` so a used token
+    stays refused through the end of its lifetime.
+- **`get_server_status`, `waiting_on`, and `find_similar` now answer while the circuit breaker is
+  open.**
+  - Through `v4.5.0a3`, an open circuit breaker refused every tool with `upstream_unavailable`,
+    `get_server_status` included.
+  - The breaker gate now refuses only tools with `requires_ews=true`. While open,
+    `get_server_status.connection` adds `circuit_open: true` and `retry_after_s`, and omits both
+    keys otherwise.
+- **Attachment `a`-alias ids from the draft tools now select the right attachment in
+  `get_attachment`.**
+  - Through `v4.5.0a3`, `get_attachment` read `a<digits>` as a zero-based index, and the draft
+    tools returned no attachment ids. With the `a` ids the draft tools return in this release,
+    `get_attachment` resolves the id to the attachment it was issued for.
+  - `get_attachment` now resolves `attachment` in order: case-insensitive file name, minted
+    `a<digits>` alias resolved to the attachment it was issued for, raw Exchange attachment `id`,
+    and zero-based digit index. A minted `a<digits>` alias from another message fails with
+    `not_found` instead of being read as an index, while unminted `a<digits>` still reads as a
+    zero-based index.
+- **Stored attendees without an address on `update_event(notify_attendees=true)` and
+  `cancel_event` are now shown in `attendees_without_address` and refused with
+  `recipient_blocked` when a recipient list is configured.**
+  - Through `v4.5.0a3` neither tool listed or checked the attendees stored on the event.
+  - Phase-one previews on meetings with attendees now list stored attendees that have only a
+    display name, such as personal distribution lists, under `attendees_without_address` next to
+    `attendees`.
+  - When `EWS_RECIPIENT_ALLOWLIST` or `EWS_RECIPIENT_DENYLIST` is set, phase one refuses the call
+    with `recipient_blocked`; with neither list set, the call proceeds.
+- **A recipient argument (`to`, `cc`, `bcc`, `attendees`) that is neither a string nor a list of
+  strings is refused with `validation`.**
+  - Checked by the dispatcher before any Exchange call, whether or not a recipient allow or deny
+    list is set.
+
+## [4.5.0a3] - 2026-11-16
+
+### Added
+- Server-side Exchange Inbox rules in `v5/` (`list_rules` at `read`, stamped `source: "live"`; `save_rule` and `delete_rule` at `draft`, serialised in-process and always two-phase confirmed) with `r`-alias ids (`rule_id` → `r`). Writable actions are strictly allow-listed to mailbox-internal filing and metadata (`move_to_folder`, `copy_to_folder`, `assign_categories`, `mark_as_read`, `mark_importance`, `stop_processing_rules`); rules that forward, redirect, auto-reply, delete, or use unsupported predicates, exceptions, unreadable XML elements, or unnameable targets are reported `editable: false` with `unsupported` (and `sends_mail` / `recipients` when sending) and refused on wholesale replace. On replace, omitting `priority` or `enabled` preserves the current rule's values and the preview reports changed fields in `changes`.
+- Fail-closed Deleted Items / Junk Email and live folder-ancestry verification for `save_rule`: `move_to_folder` and `copy_to_folder` refuse Deleted Items, Junk Email, and any subfolder below them (matched by class, distinguished id, `WELL_KNOWN` name, or raw id), fail closed if discard folder ids cannot be determined, walk live `parent_folder_id` ancestry up to `msg_folder_root` (bounded to 25 levels), and always send a real `FolderId` bound into the confirmation token alongside a SHA-256 XML fingerprint of any replaced or deleted rule.
+- Direct EWS rule write handling (`CreateInboxRule`, `SetInboxRule`, `DeleteInboxRule`): completed writes degrade to `ok: true, verified: false` if read-back fails, and deleting a disabled rule that Exchange rejects with `ErrorItemNotFound` safely neutralises the rule with a 48-character random subject token + `stop_processing_rules` before deleting it.
+- `list_rules` reads `<m:OutlookRuleBlobExists>` from `GetInboxRules` as top-level `outlook_only_rules` (`true|false|null`), and `save_rule` / `delete_rule` warn in phase-1 previews before EWS `RemoveOutlookRuleBlob=true` would discard rules disabled in Outlook or client-side send rules (and when a rule has no conditions).
+
+### Changed
+- Upgraded `v5/` dependency pin from `exchangelib==5.0.3` to `exchangelib==5.6.0` (updating the `FolderCollection.view` signature pin and adding inbox-rule service/model pins). Legacy `src/` keeps its existing pin.
+- Default `v5/` tool surface grows from 30 to **33** tools (**17** at `read`, **28** at `draft`, **33** at `full`; design cap raised from 30 to 35).
+
+### Fixed
+- Only one `ewsmcp` process per `DATA_DIR` runs the background `SyncEngine`: the leader holds a non-blocking OS file lock on `cache/sync.lock` for the life of the process while other processes on the same `DATA_DIR` read the shared SQLite mirror as followers (`get_server_status.cache.sync.role`: `"leader"` | `"follower"`), skip `EWS_CACHE_PURGE_ON_BOOT` with a warning, and retry the lock every 30 seconds to take over when the leader exits instead of multiplying Exchange delta syncs and triggering server throttling (degrading to running sync with a single logged error if `sync.lock` cannot be opened).
+
+## [4.5.0a2] - 2026-11-13
+
+### Added
+- `list_folders` rows expose `folder_class`, the raw EWS `FolderClass` string (`IPF.Note`, `IPF.Appointment`, `IPF.Contact`, …), on both the cache and live lanes (omitted when Exchange reports none); existing local mirrors gain `folders.folder_class` on open and populate it on the next hierarchy sync.
+- `get_attachment` and `get_message` sniff `smime.p7m` (`application/pkcs7-mime`) attachments via the DER `ContentInfo.contentType` OID (RFC 5652, stdlib only) and report `smime_type: signed|enveloped`; `get_attachment(mode="auto")` decodes `signed` payloads as text and leaves `enveloped` payloads as `info` with a private-key hint.
+- `create_event` and `update_event` accept `reminder_minutes` (`-1` removes a reminder), and `get_event` returns it.
+- Recurring calendar events: `create_event` accepts `recurrence` (`daily`, `weekly`, or `monthly`, with `interval`, `weekdays`, `until`, or `count`) in the server's named timezone so series keep their wall-clock time across DST changes; `get_event` returns the series rule and `type`, and `update_event` accepts `scope="series"` (required when editing a series master id).
+- `create_event` reports `invitations_pending` when an event with attendees is saved without sending invitations, and `get_event` shows `invitations_sent` to the organizer.
+- `check_messages` checks a list of subjects or senders (comma- or newline-separated string, JSON array string, or string array) against a folder in one call and returns matching messages and missing values.
+- `search_messages` accepts `folder="f:all"` to search mail folders across the mailbox (excluding deleted items, junk, drafts, and outbox), merging hits newest first with each hit's `folder` plus `folders_searched` and `folders_failed`, as well as `categories` and `flag_complete` filters (with `flag_complete` completion state writable via `update_messages`).
+- Draft file attachments: `create_draft` accepts `attachments` and the new `add_draft_attachment` tool adds a file to an existing draft (`filename`, `content_base64`, optional `content_type`; 30 tools total, `mcp>=1.30`); `send_draft` lists attachments in its preview.
+- Draft attachments by `path` from one operator-configured directory (`EWS_ATTACHMENT_DIR`, off by default), next to `content_base64`.
+- `EWS_MAX_ATTACHMENT_MB` (1 to 50, default 25): per-call attachment ceiling; the HTTP body limit follows it.
+- Folder names `sentitems`, `deleteditems`, `junkemail` are accepted wherever a folder is named.
+- The `send_draft` confirm token also binds the attachment ids (alongside names and sizes).
+
+### Changed
+- The authentication breaker's cap counts rejected submissions, including requests already in flight when the first 401 arrived, so a burst can reach the cap at once. That is deliberate: submissions are what a directory's lockout counter counts.
+- `ews_tz` now defaults to `"UTC"` — set `EWS_TZ` if you relied on the old default.
+- Replaced the host-specific Compose file with `v5/docker-compose.example.yml` (loopback port, `read` tier, sends off, data volume, `/livez` health check).
+- Multi-folder searches (`f:all`, `recursive`) are bounded: at most 200 folders per call (the rest reported as `folders_skipped`) and `offset + limit` at most 500; a throttled folder fails the call as `throttled`; cancellation propagates.
+- `total_available` for `flag_complete=false` is null (counting it walks nearly the whole folder); `next_offset` says whether more exist.
+- `get_message` reports `flag_complete` only when read live (`fresh=true`).
+- CI: the lint rule set is pinned in `v5/pyproject.toml`, so a new ruff release cannot turn the gate red on an untouched tree.
+- Repository documentation layout: root `README.md` acts as a single front door (version guide and stdio-first quick start), `docs/README.md` maps all documentation, the 4.0 guides live under `docs/legacy/`, and `v5/docs/API.md` includes a generated per-tool parameter reference drift-checked by `dump_tool_table.py`.
+- Removed legacy shell helper scripts (`run.sh`, `scripts/build.sh`, `scripts/deploy.sh`, `scripts/setup.sh`, `scripts/setup-basic-auth.sh`) and redundant `.env.*.example` templates so one template per line remains (root `.env.example` for 4.0 and `v5/.env.example` for 4.5).
+- README, API reference, design notes and the contributor guide brought up to date for 4.5.0a2 (operator notes for `auth_failed`, upgrade notes, a caution for the 4.0 line).
+
+### Fixed
+- `send_draft` sends exactly what was previewed: the confirm gate hands the handler the hash it verified, the handler fetches the draft once, re-checks the hash on that object and sends that object; a draft changed after the preview is refused with `confirm_invalid`. Draft tools (`update_draft`, `add_draft_attachment`, `delete_draft`, `send_draft`) are serialised per draft. Before, a change landing between verification and sending went out unreviewed.
+- `update_draft` refuses items outside Drafts, like the other draft tools.
+- A tool call that completed is no longer reported as `auth_failed` because another call saw a 401 at the same time.
+- A 401 that says the account is locked out is counted and raised at once even when the response also carries `Connection: close` (the library would report it as a busy server and retry).
+- Only an authenticated round trip closes the authentication breaker: after the cooldown the next call probes first, so a call answered from memory can no longer reset the count.
+- Lockout-guard edge cases found in a second review: a half-open call does not probe if a rejection landed while it was queued; a probe that overlaps another thread's rejection is not reported as warm; a 401 swallowed inside a tool function and followed by another error is still `auth_failed`; listing well-known folders stops at the first rejection instead of asking four more times.
+- After a 401 inside a tool call the connection manager always arms one recovery probe after the cooldown, also with the heartbeat disabled; a half-open probe keeps its claim until the worker finishes.
+- `set_oof`, `create_event` and `update_event` accept times with an explicit non-zero UTC offset (they failed with `UnknownTimeZone`): aware inputs are converted to the configured named zone.
+- `update_messages(flag_complete=false)` only clears a completed flag; an open follow-up flag is left alone.
+- Draft and reply fetches request only the fields they use, so a draft's attachments and MIME content are no longer downloaded on every draft operation.
+- `search_messages` with `sender` on `folder="f:all"` or `recursive=true` returns every match across pages, with the same paging contract as a single folder.
+- `check_messages` takes one folder only, cancels the remaining searches on the first failure and fetches four fields per message.
+- All-day events appear in the mirror on each of their days, including the last.
+- `get_attachment` applies the 5 MiB S/MIME sniff cap in `mode="info"` and `mode="auto"`.
+- `recursive=true` rooted at Deleted Items, Drafts, Junk or Outbox walks that subtree.
+- All-day calendar items no longer return `start`/`end` as null when exchangelib hands back `date` objects: they format as `YYYY-MM-DD`, event cards set `all_day: true`, and the cache mirror stores midnight in the server timezone.
+- OAuth discovery and registration paths (`/.well-known/oauth-*`, `/register`) return 404 instead of inheriting the `MCP_API_KEY` gate's 401 so clients treat OAuth as unsupported; clients that probe `/mcp` unauthenticated before attaching headers should omit `MCP_API_KEY` and rely on network isolation (`x-api-key` on `/api/tools/<name>` is unaffected).
+- A password that Exchange rejects is no longer resubmitted. An HTTP 401 now fails at once (`RejectingFaultTolerance` raises `UnauthorizedError`, mapped ahead of throttling without `"401"` substring false positives while preserving retries on 503 and SOAP busy) instead of being retried as throttling; an authentication circuit breaker in `EWSGateway` blocks every path to Exchange (tool calls, warm-up, heartbeat, background sync) for `EWS_AUTH_FAILURE_COOLDOWN_SECONDS` (default 900) and stops permanently after `EWS_AUTH_MAX_REJECTIONS` (default 3) until the process restarts. New connection state `auth_failed` on `/readyz`, `/metrics`, and `get_server_status`; tools answer `auth_failed` with a hint that retrying will not help. Closes the account-lockout path reported in #161 across every mode.
+- An empty `EWS_AUTH_TYPE_FORCE` is treated as unset instead of failing start-up.
+- `EWS_AUTH_TYPE_FORCE=ntlm` works: the setting was handed to exchangelib as is, whose NTLM constant is upper-case, so a forced NTLM failed validation before any request was sent.
+- On a 401 the log names the authentication schemes the server offered (`WWW-Authenticate`) next to the configured one without logging credentials.
+- `get_message` and `get_attachment(mode="info")` no longer download attachment bytes for ordinary files; S/MIME sniffing reads only PKCS#7 candidates, off the event loop (up to 5 MiB in `get_message`).
+- `check_messages(field="sender")` asks Exchange (AQS `from:`) on the live lane instead of scanning only the newest 50 messages; whole-word matching also applies to sender names; `values` accepts an array of strings as documented; `fresh` and provenance stamps added.
+- `search_messages(recursive=true)` returns hits newest first across folders with a correct offset: it now runs on the same per-folder search and merge as `folder="f:all"`, labels each hit with its folder, and reports `folders_searched` / `folders_failed`.
+- `flag_complete=false` is applied on whole-mailbox and recursive searches (it was silently dropped there).
+- `check_availability` free/busy window and results are anchored on the Exchange timezone (#141, closes #150); regression tests added.
+- The legacy 4.0 tree: `create_reply_draft(reply_all=true)` keeps the original `Cc` in `Cc` instead of promoting it to `To`, and no longer loses it when the caller adds `Cc` (#138).
+- `create_draft(mode="reply_all")` removes the mailbox's own address from `To` and `Cc`, drops `Cc` entries already in `To`, and adds the caller's `to`, `cc`, `bcc` instead of discarding them.
+- `set_oof(state="scheduled")` validates `start`/`end` before calling Exchange and sends the window in UTC; the result reports `start` and `end`.
+- Recipient allow/deny lists normalise each address (whitespace, case, `Name <address>`) before matching; a malformed recipient is a `validation` error when a list is configured.
+- `get_event` no longer fails on an occurrence whose series master is not in the mailbox; `update_event(scope="series")` works on all-day series.
+- `mail_folders` tolerates a mailbox without one of the well-known folders.
 
 ## [4.5.0a1] - 2026-07-11 (pre-release; the `v5/` tree)
 
