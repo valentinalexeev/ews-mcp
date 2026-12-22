@@ -348,6 +348,24 @@ errors fall back to live Exchange automatically.
 - Set `EWS_CACHE_PURGE_ON_BOOT=true` for a single restart to rebuild the mirror cleanly, then unset
   it so later restarts resume from saved `sync_state` tokens.
 
+## MCP Events (optional)
+
+Push new mail to MCP clients as the `ews.message.created` event over `events/poll` and
+`events/stream` (DESIGN.md §Events). Events come from the background sync, so they need
+`EWS_CACHE_ENABLED=true` and arrive within one `EWS_CACHE_SYNC_SECONDS` cycle.
+
+| setting | default | limits | what it does |
+|---|---|---|---|
+| `EWS_EVENTS_ENABLED` | `False` | - | Advertise the Events capability and log new mail for it. When `False`, nothing is logged or offered. |
+| `EWS_EVENTS_FOLDERS` | `'inbox'` | - | Comma-separated folders that fire events. Each must also be in `EWS_CACHE_FOLDERS`; others are logged as a warning and never fire. |
+| `EWS_EVENTS_LOG_SIZE` | `1000` | `10`–`100000` | Newest change-log rows kept for replay. A cursor older than the log resumes at the oldest row with `truncated: true`. |
+
+**When to change it:**
+
+- Enable `EWS_EVENTS_ENABLED=true` when a client should react to new mail instead of polling
+  tools. Payloads carry metadata and the Outlook on the web link, never the body.
+- Raise `EWS_EVENTS_LOG_SIZE` if clients stay disconnected for long and must replay what they missed.
+
 ## Semantic search (optional)
 
 These settings enable optional hybrid vector search via `search_messages(mode="semantic")` and the

@@ -113,6 +113,7 @@ class Context:
     sync: Any = None  # SyncEngine | None
     semantic: Any = None  # SemanticIndex adapter | None
     lease: Any = None  # SyncLease | None
+    events: Any = None  # EventHub | None (MCP Events off)
     registry: Dict[str, ToolSpec] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
     counters: Dict[str, int] = field(default_factory=dict)
