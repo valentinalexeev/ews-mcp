@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     ews_cache_window_days: int = 365
     ews_cache_purge_on_boot: bool = False  # admin path: wipe + resync from scratch
 
+    # --- MCP Events (DESIGN.md §Events; off = no capability, no log writes) --
+    ews_events_enabled: bool = False
+    ews_events_folders: str = "inbox"  # each must also be in EWS_CACHE_FOLDERS
+    ews_events_log_size: int = Field(default=1000, ge=10, le=100_000)
+
     # --- Optional semantic tier (adapter; core stays dependency-free) --------
     ews_semantic_index: Literal["none", "pgvector"] = "none"
     ews_semantic_pg_dsn: Optional[str] = None  # from env only, never committed

@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 # Recorded in meta.schema so an operator inspecting a mirror can tell which
 # shape it holds; the migration itself is the additive check in _ensure_schema.
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -121,6 +121,18 @@ CREATE TABLE IF NOT EXISTS sync_state (
     key   TEXT PRIMARY KEY,
     token TEXT,
     as_of INTEGER
+);
+-- MCP Events change log (DESIGN.md §Events). AUTOINCREMENT so a pruned
+-- seq is never reused: a cursor names one position forever. Snapshot rows
+-- carry RAW ids; aliases are minted when an event is served.
+CREATE TABLE IF NOT EXISTS change_log (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           INTEGER NOT NULL,
+    event        TEXT NOT NULL,
+    folder       TEXT NOT NULL,
+    ews_id       TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE (event, folder, ews_id)
 );
 CREATE TABLE IF NOT EXISTS sender_sigs (
     sender_email TEXT NOT NULL,
@@ -392,6 +404,74 @@ class CacheStore:
                 "VALUES (?, ?, ?)",
                 (key, token, int(as_of_ts if as_of_ts is not None else time.time())),
             )
+
+    # ---------------------------------------------------------- change log
+
+    def append_changes(self, rows: List[Dict[str, Any]], keep: int) -> int:
+        """Append change-log rows and prune to the newest ``keep``.
+
+        ``rows`` hold ``event``, ``folder``, ``ews_id`` and ``payload``. A
+        row already logged for the same (event, folder, ews_id) is ignored,
+        so a cycle replayed after a crash does not announce mail twice.
+        Returns how many rows were new."""
+        if not rows:
+            return 0
+        added = 0
+        now = int(time.time())
+        with self._write() as conn:
+            for r in rows:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO change_log "
+                    "(ts, event, folder, ews_id, payload_json) VALUES (?, ?, ?, ?, ?)",
+                    (now, r["event"], r["folder"], r["ews_id"],
+                     json.dumps(r["payload"], ensure_ascii=False)),
+                )
+                added += cur.rowcount
+            conn.execute(
+                "DELETE FROM change_log WHERE seq <= "
+                "(SELECT MAX(seq) FROM change_log) - ?",
+                (max(1, int(keep)),),
+            )
+        return added
+
+    def change_log_bounds(self) -> Tuple[int, int]:
+        """(oldest retained seq, newest seq); (0, head) when empty."""
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM change_log").fetchone()
+            hi = row["hi"]
+            if hi is None:
+                seqrow = conn.execute(
+                    "SELECT seq FROM sqlite_sequence WHERE name='change_log'"
+                ).fetchone()
+                head = int(seqrow["seq"]) if seqrow else 0
+                return 0, head
+        return int(row["lo"]), int(hi)
+
+    def read_changes(self, event: str, folder: str, after: int,
+                     limit: int) -> List[Dict[str, Any]]:
+        """Rows of one event and folder with seq > after, oldest first."""
+        with self._read() as conn:
+            cur = conn.execute(
+                "SELECT seq, ts, payload_json FROM change_log "
+                "WHERE event=? AND folder=? AND seq>? ORDER BY seq LIMIT ?",
+                (event, folder, int(after), int(limit)),
+            )
+            return [{"seq": r["seq"], "ts": r["ts"],
+                     "payload": json.loads(r["payload_json"])} for r in cur]
+
+    def get_meta(self, key: str) -> Optional[str]:
+        with self._read() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def ensure_meta(self, key: str, value: str) -> str:
+        """Set ``key`` once; return the stored value (first writer wins)."""
+        with self._write() as conn:
+            conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
+                         (key, value))
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"]
 
     def purge(self) -> None:
         """Drop every mirrored row and sync token (admin path; the next

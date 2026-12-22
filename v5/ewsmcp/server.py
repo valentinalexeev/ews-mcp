@@ -14,6 +14,7 @@ from .audit import AuditLog
 from .cache import CacheStore, SyncEngine, SyncLease
 from .cache.lease import DEFAULT_RETRY_SECONDS, LOCK_FILENAME
 from .config import Settings
+from .events import install_events
 from .gateway.client import EWSGateway
 from .gateway.connection import ConnectionManager
 from .ids import NullAliaser, get_aliaser
@@ -146,11 +147,13 @@ async def start_connection_manager(
             if ctx.lease is not None and not ctx.lease.held:
                 return
             try:
+                extra = {"on_change": ctx.events.notify} if ctx.events is not None else {}
                 engine = SyncEngine(
                     ctx.settings,
                     ctx.gateway,
                     ctx.cache,
                     semantic=ctx.semantic,
+                    **extra,
                 )
                 await engine.start()
                 if stopped:
@@ -288,6 +291,7 @@ def build_mcp_server(ctx: Context) -> Server:
         return to_mcp_result(
             await dispatch(ctx, spec, dict(arguments or {}), transport="mcp"))
 
+    ctx.events = install_events(server, ctx)
     return server
 
 

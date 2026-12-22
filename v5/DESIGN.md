@@ -347,6 +347,31 @@ without re-downloading or re-extracting and without writing mail to disk.
   (+ `as_of` for cache); `fresh:true` forces live. `EWS_CACHE_ENABLED=
   false` = pure EWS reads, fully functional.
 
+## §Events — new mail, pushed (see `events.py`)
+
+Opt-in (`EWS_EVENTS_ENABLED`, default off: no capability, no log writes).
+One event, `ews.message.created`, for `EWS_EVENTS_FOLDERS` (inbox).
+
+- The sync engine is the only source: after a delta cycle applies the
+  `create` changes of an event folder, it appends them to `change_log` in
+  the mirror and wakes the streams. Nothing else polls Exchange. The first
+  sync of a folder (no token) is a backfill and logs nothing. EWS reports
+  a move or restore into the folder as a `create`, so those fire too.
+- The OWA read link (`WebClientReadFormQueryString`) is a complex field,
+  fetched with ONE batched `GetItem` per cycle for that cycle's new mail.
+  A failed fetch drops the link, never the event.
+- `change_log` rows hold raw ids; the served event carries aliases (§Ids)
+  and metadata only — no body. Subject and sender are untrusted.
+- `events/list`, `events/poll`, `events/stream`. The stream is the reply to
+  one request, so stateless Streamable HTTP serves it. Cursors are
+  `v1.<mirror epoch>.<seq>`; seqs are never reused, and a pruned or foreign
+  cursor resumes at the oldest kept row with `truncated: true`. A follower
+  (no sync lease) re-reads the shared log every 5 s.
+- No webhooks (`events/subscribe` answers -32026): one bearer token means
+  no per-subscriber owner to bind a callback to.
+- SDK 1.x has no Events: `events.py` adds one request type to the SDK's
+  closed union and one handler; the SDK dispatcher is untouched.
+
 ## §Errors — a taxonomy, not tracebacks
 
 `validation | auth_failed | tier_blocked | kill_switch |

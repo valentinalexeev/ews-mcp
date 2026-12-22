@@ -21,7 +21,7 @@ import logging
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from exchangelib.errors import UnauthorizedError
@@ -40,6 +40,10 @@ ITEM_FIELDS = [
     "has_attachments", "importance", "categories", "conversation_id",
     "message_id", "to_recipients",
 ]
+# EWS WebClientReadFormQueryString. A complex field: exchangelib fetches it
+# with GetItem only, so new-mail events get it in one batched fetch.
+WEB_LINK_FIELD = "web_client_read_form_query_string"
+MESSAGE_CREATED = "ews.message.created"
 TASK_FIELDS = ["id", "changekey", "subject", "due_date", "is_complete", "status"]
 BODY_CLEAN_MAX = 20_000
 CALENDAR_WINDOW_DAYS = 14
@@ -139,7 +143,8 @@ def row_from_task(item: Any, tz: str) -> Dict[str, Any]:
 
 class SyncEngine:
     def __init__(self, settings: Any, gateway: Any, store: CacheStore,
-                 semantic: Any = None):
+                 semantic: Any = None,
+                 on_change: Optional[Callable[[], None]] = None):
         self.settings = settings
         self.gateway = gateway
         self.store = store
@@ -154,6 +159,14 @@ class SyncEngine:
         self._task: Optional[asyncio.Task] = None
         self._stopped = False
         self._last_slow_ts = 0.0
+        # MCP Events: folders whose new mail is logged, and the wake-up the
+        # event streams wait on (called from the EWS pool thread).
+        self.event_folders = (
+            {k.strip().lower()
+             for k in (settings.ews_events_folders or "").split(",") if k.strip()}
+            if getattr(settings, "ews_events_enabled", False) else set()
+        )
+        self.on_change = on_change
 
     # ------------------------------------------------------------ lifecycle
 
@@ -220,6 +233,7 @@ class SyncEngine:
             upserts: List[Dict[str, Any]] = []
             deletes: List[str] = []
             read_flags: List[tuple] = []
+            created: List[Dict[str, Any]] = []
             for change_type, payload in folder.sync_items(
                 sync_state=token, only_fields=ITEM_FIELDS,
             ):
@@ -228,13 +242,19 @@ class SyncEngine:
                     if received is not None and received < window_floor:
                         continue  # outside the mirror window — skip storing
                     if getattr(payload, "id", None):
-                        upserts.append(row_from_message(payload, key, tz))
+                        row = row_from_message(payload, key, tz)
+                        upserts.append(row)
+                        if change_type == "create":
+                            created.append(row)
                 elif change_type == "delete":
                     deletes.append(str(payload.id))
                 elif change_type == "read_flag_change":
                     item_id, is_read = payload
                     read_flags.append((str(item_id.id), bool(is_read)))
             self.store.upsert_messages(upserts)
+            # The first sync of a folder (no token) is a backfill, not news.
+            if token is not None and key in self.event_folders and created:
+                self._log_created(account, key, created)
             self.store.delete_messages_by_id(deletes)
             for ews_id, is_read in read_flags:
                 self.store.set_read_flag([ews_id], is_read)
@@ -250,6 +270,43 @@ class SyncEngine:
                     self.semantic.delete(deletes)
                 except Exception as exc:
                     logger.warning("semantic indexing skipped this cycle: %s", exc)
+
+    def _log_created(self, account: Any, key: str,
+                     created: List[Dict[str, Any]]) -> None:
+        """Log new mail in an event folder and wake the event streams.
+
+        ``created`` holds the cycle's ``create`` rows (EWS also reports a
+        move or restore into the folder as a create). Never raises: events
+        ride the sync, they never gate it."""
+        try:
+            links: Dict[str, str] = {}
+            try:
+                ids = [(r["ews_id"], None) for r in created]
+                for item in account.fetch(ids=ids, only_fields=[WEB_LINK_FIELD]):
+                    if isinstance(item, Exception):
+                        continue
+                    link = getattr(item, WEB_LINK_FIELD, None)
+                    item_id = getattr(item, "id", None)
+                    if item_id and isinstance(link, str) and link.strip():
+                        links[str(item_id)] = link.strip()
+            except Exception as exc:  # the link is a convenience
+                logger.debug("web link fetch skipped: %s", exc)
+            rows = []
+            for r in created:
+                payload = {k: r.get(k) for k in (
+                    "ews_id", "changekey", "conversation_id", "sender_name",
+                    "sender_email", "subject", "date_iso", "is_read",
+                    "has_attachments", "importance", "internet_message_id")}
+                if r["ews_id"] in links:
+                    payload["web_link"] = links[r["ews_id"]]
+                rows.append({"event": MESSAGE_CREATED, "folder": key,
+                             "ews_id": r["ews_id"], "payload": payload})
+            added = self.store.append_changes(
+                rows, keep=int(self.settings.ews_events_log_size))
+            if added and self.on_change is not None:
+                self.on_change()
+        except Exception as exc:
+            logger.warning("event log skipped this cycle: %s", exc)
 
     def _sync_slow_lane(self, account: Any) -> None:
         """Folder tree + expanded calendar window + tasks (every ~10 min)."""
